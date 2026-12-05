@@ -1,0 +1,242 @@
+name: CI
+
+# What docs/testing.md describes, on x86_64 and aarch64. A push runs all
+# of it, with the short traces; a push to main or to a *-pre branch
+# traces every operation, which takes most of an hour. Each night, and a
+# run started by hand, do that too and fuzz for longer.
+#
+# GitHub starts a scheduled run, and offers one by hand, only from the
+# copy of this file on the default branch, main. While the work is on a
+# *-pre branch and main has no copy, the pushes to that branch are the
+# only runs there are, which is why they trace everything.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 4 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Every build mode on both arches, against the pinned lightc, which
+  # configure builds in the same mode: configure, build, then ninja test.
+  # In the freestanding modes that runs the suites on lightc's test.h, the
+  # tool's cases (tests/cli/run.sh) and the check for division
+  # instructions; in hosted mode, the suites and the tool's cases under
+  # AddressSanitizer and UndefinedBehaviorSanitizer, and with clang each
+  # fuzz target for a fixed number of inputs. CFLAGS=-Werror makes every
+  # warning fail the cell.
+  #
+  # The runners' OpenSSL is older than 3.5, so hosted mode leaves the
+  # comparison with it out here, and says so; the job below runs it.
+  build:
+    name: ${{ matrix.runner == 'ubuntu-24.04-arm' && 'aarch64' || 'x86_64' }} ${{ matrix.cc }} ${{ matrix.mode }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        mode: [debug, release, tiny, ubsan, hosted]
+        cc: [gcc-14]
+        include:
+          - { runner: ubuntu-24.04, mode: hosted, cc: clang }
+          - { runner: ubuntu-24.04-arm, mode: hosted, cc: clang }
+    env:
+      CC: ${{ matrix.cc }}
+      CFLAGS: -Werror
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      # As lightbox's CI: apt asks a mirror that doesn't answer for 30 s three
+      # times, unless told otherwise.
+      - name: Install the toolchain
+        run: |
+          echo 'Acquire::Retries "3"; Acquire::http::Timeout "30"; Acquire::https::Timeout "30";' |
+            sudo tee /etc/apt/apt.conf.d/80-lightseal-ci > /dev/null
+          sudo apt-get update
+          sudo apt-get install -y ninja-build ${{ matrix.cc }}
+      - name: Configure
+        run: ./configure ${{ matrix.mode }}
+      - name: Build
+        run: ninja
+      - name: Test
+        run: ninja test
+
+  # The library against OpenSSL (tests/hosted/oracle.c), which needs
+  # OpenSSL 3.5 for ML-KEM: in a container that has it. Building the
+  # oracle and a fuzz target by name makes the job fail, and not pass with
+  # less, if configure left either out.
+  oracle:
+    name: Comparison with OpenSSL
+    runs-on: ubuntu-24.04
+    container: debian:trixie
+    timeout-minutes: 20
+    env:
+      CC: clang
+      CFLAGS: -Werror
+    steps:
+      - name: Install the toolchain
+        run: |
+          apt-get update
+          apt-get install -y git ninja-build clang libssl-dev
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - name: Configure
+        run: ./configure hosted
+      - name: Build
+        run: ninja build/oracle build/fuzz/fuzz_open && ninja
+      - name: Test
+        run: ninja test
+
+  # The tool against tools/reference/lightseal_ref.py, a second
+  # implementation in Python: each reads the keys and the sealed messages
+  # that the other wrote, and the known answers in tests/vectors/ are
+  # the ones the reference writes (tests/reference/run.sh).
+  reference:
+    name: The reference
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CC: gcc-14
+      CFLAGS: -Werror
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - name: Install the toolchain
+        run: |
+          echo 'Acquire::Retries "3"; Acquire::http::Timeout "30"; Acquire::https::Timeout "30";' |
+            sudo tee /etc/apt/apt.conf.d/80-lightseal-ci > /dev/null
+          sudo apt-get update
+          sudo apt-get install -y ninja-build gcc-14 python3
+      - name: Build
+        run: ./configure release && ninja
+      - name: Compare
+        run: sh tests/reference/run.sh
+
+  # The public header alone and a program that calls all of it, with each
+  # compiler, as C23 and as C17: GCC 14, the runner's gcc, clang, and on
+  # x86_64 the aarch64 cross compiler.
+  headers:
+    name: Headers (${{ matrix.runner == 'ubuntu-24.04-arm' && 'aarch64' || 'x86_64' }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            packages: gcc-14 clang gcc-aarch64-linux-gnu
+            compilers: gcc-14 gcc clang aarch64-linux-gnu-gcc
+          - runner: ubuntu-24.04-arm
+            packages: gcc-14 clang
+            compilers: gcc-14 gcc clang
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the compilers
+        run: |
+          echo 'Acquire::Retries "3"; Acquire::http::Timeout "30"; Acquire::https::Timeout "30";' |
+            sudo tee /etc/apt/apt.conf.d/80-lightseal-ci > /dev/null
+          sudo apt-get update
+          sudo apt-get install -y ${{ matrix.packages }}
+      - name: Check
+        run: sh ci/headers.sh ${{ matrix.compilers }}
+
+  # The constant-time checks of docs/testing.md, a lane to a job, so that
+  # one that fails says which:
+  #
+  #   msan      tests/ct_check.c under clang's MemorySanitizer, at -O1, -Os,
+  #             -O2 and -O3
+  #   valgrind  the same under valgrind's memcheck, built by GCC and by
+  #             clang at -O2, -Os and -O3
+  #   trace     the blocks of machine code the release build executes,
+  #             under QEMU: every operation, which takes most of an hour,
+  #             for a push to main or a *-pre branch, at night and by
+  #             hand; the operations that take seconds otherwise
+  constant-time:
+    name: Constant time, ${{ matrix.lane }} (${{ matrix.runner == 'ubuntu-24.04-arm' && 'aarch64' || 'x86_64' }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        lane: [msan, valgrind, trace]
+        include:
+          - { lane: msan, packages: clang }
+          - { lane: valgrind, packages: gcc-14 clang valgrind }
+          - { lane: trace, packages: gcc-14 qemu-user }
+    env:
+      CC: gcc-14
+      CT_COMPILERS: gcc-14 clang
+      WHOLE_TRACE: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref_name == 'main' || endsWith(github.ref_name, '-pre'))) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - name: Install the tools
+        run: |
+          echo 'Acquire::Retries "3"; Acquire::http::Timeout "30"; Acquire::https::Timeout "30";' |
+            sudo tee /etc/apt/apt.conf.d/80-lightseal-ci > /dev/null
+          sudo apt-get update
+          sudo apt-get install -y ninja-build ${{ matrix.packages }}
+      - name: Check
+        if: matrix.lane != 'trace'
+        run: sh ci/ct-check.sh ${{ matrix.lane }}
+      - name: Trace the short operations
+        if: matrix.lane == 'trace' && env.WHOLE_TRACE != 'true'
+        run: |
+          ./configure release
+          ninja
+          sh ci/ct-trace.sh build/ct_trace aead x448 mlkem
+      - name: Trace every operation
+        if: matrix.lane == 'trace' && env.WHOLE_TRACE == 'true'
+        run: sh ci/ct-check.sh trace
+
+  # Each fuzz target for a minute, or ten at night, from the corpus the
+  # runs before left (ci/fuzz.sh). An input that fails is kept with the
+  # job, with the logs.
+  fuzz:
+    name: Fuzzing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - name: Install the toolchain
+        run: |
+          echo 'Acquire::Retries "3"; Acquire::http::Timeout "30"; Acquire::https::Timeout "30";' |
+            sudo tee /etc/apt/apt.conf.d/80-lightseal-ci > /dev/null
+          sudo apt-get update
+          sudo apt-get install -y ninja-build clang
+      - uses: actions/cache/restore@v5
+        with:
+          path: build/fuzz-corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+      - name: Fuzz
+        run: sh ci/fuzz.sh ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '600' || '60' }}
+      - uses: actions/cache/save@v5
+        if: always() && hashFiles('build/fuzz-corpus/**') != ''
+        with:
+          path: build/fuzz-corpus
+          key: fuzz-corpus-${{ github.run_id }}
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: fuzz-failures
+          path: |
+            build/fuzz-crashes
+            build/fuzz/*.campaign.log
+          if-no-files-found: ignore

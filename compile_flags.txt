@@ -1,0 +1,13 @@
+-xc
+-std=c23
+-ffreestanding
+-Wall
+-Wextra
+-Wpedantic
+-Iinclude
+-Isrc
+-Itests
+-Ilightc/include
+-I../lightc/include
+-Ilightc/tests
+-Wno-gnu-auto-type
