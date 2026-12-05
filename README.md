@@ -180,9 +180,9 @@ say how. A cross build runs its tests under an emulator:
 - Fuzzing of everything that reads untrusted bytes, under
   AddressSanitizer and UndefinedBehaviorSanitizer.
 - 413 cases through the tool.
-- Constant time, by four different methods, three of which have been
-  run, because compilers have turned constant-time C into leaking
-  machine code in each of the last three years.
+- Constant time, by four different methods, because compilers have
+  turned constant-time C into leaking machine code in each of the last
+  three years.
 - Each of these checks against defects planted on purpose.
 
 ## License

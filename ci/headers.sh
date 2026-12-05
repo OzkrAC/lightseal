@@ -7,9 +7,10 @@
 #
 #   - as C23 (-std=c2x on compilers older than GCC 14) with -Wpedantic;
 #   - as C17 without -Wpedantic, with a compiler that takes C23's
-#     [[attribute]] syntax in C17 as an extension, as GCC 14 and clang do.
-#     A compiler that rejects it gets only the C23 compile, and the script
-#     says so.
+#     [[attribute]] syntax in C17 as an extension, with the gnu:: names
+#     the header uses, as GCC 14 and clang do. A compiler that rejects it
+#     gets only the C23 compile, and the script says so: GCC 13 is one,
+#     since it takes [[nodiscard]] in C17 and not [[gnu::nonnull]].
 #
 # Then a program that calls every function the header declares is
 # compiled the same ways, so that a declaration that no longer parses, or
@@ -102,7 +103,7 @@ for cc in "$@"; do
         continue
     fi
     if "$cc" -std=c23 -x c -E /dev/null >/dev/null 2>&1; then c23=-std=c23; else c23=-std=c2x; fi
-    printf 'void f(void);\n[[nodiscard]] int g(void);\n' > "$work/probe.c"
+    printf 'void f(void);\n[[nodiscard, gnu::nonnull]] int g(int *p);\n' > "$work/probe.c"
     standards="$c23:-Wpedantic"
     if "$cc" -std=c17 -Werror -fsyntax-only "$work/probe.c" >/dev/null 2>&1; then
         standards="$standards -std=c17:"

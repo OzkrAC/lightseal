@@ -1,11 +1,14 @@
 name: CI
 
 # What docs/testing.md describes, on x86_64 and aarch64. A push runs all
-# of it but the long traces; each night, and a run started by hand, add
-# those and fuzz for longer.
+# of it, with the short traces; a push to main or to a *-pre branch
+# traces every operation, which takes most of an hour. Each night, and a
+# run started by hand, do that too and fuzz for longer.
 #
-# This file has not run yet (docs/testing.md, What has not been run). Its
-# first failures may be the runners', not the code's.
+# GitHub starts a scheduled run, and offers one by hand, only from the
+# copy of this file on the default branch, main. While the work is on a
+# *-pre branch and main has no copy, the pushes to that branch are the
+# only runs there are, which is why they trace everything.
 
 on:
   push:
@@ -157,9 +160,9 @@ jobs:
   #   valgrind  the same under valgrind's memcheck, built by GCC and by
   #             clang at -O2, -Os and -O3
   #   trace     the blocks of machine code the release build executes,
-  #             under QEMU, for the operations that take seconds; the
-  #             night's run does every operation, which takes most of an
-  #             hour
+  #             under QEMU: every operation, which takes most of an hour,
+  #             for a push to main or a *-pre branch, at night and by
+  #             hand; the operations that take seconds otherwise
   constant-time:
     name: Constant time, ${{ matrix.lane }} (${{ matrix.runner == 'ubuntu-24.04-arm' && 'aarch64' || 'x86_64' }})
     runs-on: ${{ matrix.runner }}
@@ -176,6 +179,7 @@ jobs:
     env:
       CC: gcc-14
       CT_COMPILERS: gcc-14 clang
+      WHOLE_TRACE: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref_name == 'main' || endsWith(github.ref_name, '-pre'))) }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -190,13 +194,13 @@ jobs:
         if: matrix.lane != 'trace'
         run: sh ci/ct-check.sh ${{ matrix.lane }}
       - name: Trace the short operations
-        if: matrix.lane == 'trace' && github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
+        if: matrix.lane == 'trace' && env.WHOLE_TRACE != 'true'
         run: |
           ./configure release
           ninja
           sh ci/ct-trace.sh build/ct_trace aead x448 mlkem
       - name: Trace every operation
-        if: matrix.lane == 'trace' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        if: matrix.lane == 'trace' && env.WHOLE_TRACE == 'true'
         run: sh ci/ct-check.sh trace
 
   # Each fuzz target for a minute, or ten at night, from the corpus the
