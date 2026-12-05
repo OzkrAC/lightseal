@@ -1,0 +1,626 @@
+#!/bin/sh
+# lightseal — configure script
+# Generates build.ninja for the selected build mode.
+#
+# Usage:
+#   ./configure              — release (default)
+#   ./configure debug        — debug symbols, no optimization
+#   ./configure tiny         — minimal size
+#   ./configure ubsan        — undefined behavior traps, debug symbols
+#   ./configure hosted       — with libc, under AddressSanitizer and
+#                              UndefinedBehaviorSanitizer: the suites again,
+#                              the comparison with OpenSSL, and with clang
+#                              the fuzz targets (docs/testing.md)
+#   ./configure ctcheck      — with libc and clang's MemorySanitizer: the
+#                              constant-time check (docs/testing.md)
+#   ./configure ctgrind      — with libc, as the release build compiles, for
+#                              valgrind's memcheck: the constant-time check
+#                              of the machine code (docs/testing.md)
+#   ./configure clean        — remove build artifacts, the submodule's too
+#
+# Then, in the tree root:
+#   ninja                    — build the library, the lightseal tool and
+#                              the suites
+#   ninja test               — run the suites and the tool's cases
+#                              (tests/cli/run.sh); in hosted mode also
+#                              the comparison with OpenSSL and each fuzz
+#                              target for a fixed number of runs; in
+#                              ctcheck and ctgrind mode, tests/ct_check.c
+#                              alone
+#
+# The modes are lightc's, plus hosted, ctcheck and ctgrind. debug, release,
+# tiny and ubsan build freestanding programs on lightc, as lightc builds
+# its own. The other three build the same sources with the C library
+# instead, so that they can run under the sanitizers, which need their
+# runtimes, and under valgrind, whose requests are made through a header
+# of its own: the library's sources call nothing in liblightc.a but
+# lc_random_bytes, which tests/hosted/shim.c gives them there.
+#
+# lightc is found in this order, as lightbox and lightparser find it:
+#   1. LIGHTC=/path   in the environment
+#   2. lightc/        the pinned git submodule (git submodule update --init)
+#   3. ../lightc/     a sibling checkout
+# Only the submodule is configured and built from here, in the same mode as
+# lightseal. A LIGHTC= or sibling tree is someone else's working copy:
+# lightseal links its build/liblightc.a, and stops with a hint if there is
+# none.
+#
+# Environment (an empty value counts as unset):
+#   CC      — the compiler (default gcc; clang in ctcheck mode). It sets the
+#             target: the arch is the first field of `$CC -dumpmachine`,
+#             x86_64 or aarch64. A cross compiler builds everything; ninja
+#             test then runs the programs through RUNNER.
+#   AR      — the archiver (default: CC's prefix and ar, else ar).
+#   OBJDUMP — the disassembler for ci/no-division.sh, which ninja test
+#             runs on the library's objects in the modes without the C
+#             library (default: AR's prefix and objdump, else objdump).
+#             Without one, that check is left out, and configure says so.
+#   CFLAGS  — added after configure's own C flags, so they can override
+#             them. CI passes -Werror. lightc's own build doesn't get them.
+#   LDFLAGS — added after configure's own link flags.
+#   LIGHTC  — the lightc tree to build against.
+#   RUNNER  — a command that runs a test program, such as
+#             "qemu-aarch64" for an aarch64 build on x86_64.
+#   VALGRIND — the valgrind that ctgrind mode runs the check under
+#             (default valgrind).
+#   OPENSSL_LIBS — how the hosted mode links OpenSSL's libcrypto, 3.5 or
+#             newer, for tests/hosted/oracle.c (default -lcrypto). Without
+#             one that links, the comparison is left out, and configure
+#             says so.
+
+set -e
+
+BUILDDIR="build"
+
+# CDPATH= keeps cd from looking up the path in the caller's CDPATH.
+CDPATH= cd -- "$(dirname -- "$0")"
+
+MODE="${1:-release}"
+
+if [ "$MODE" = clean ]; then
+    echo "Cleaning ${BUILDDIR}/"
+    rm -rf "$BUILDDIR"
+    # The submodule's build too, which configure makes there; never a
+    # LIGHTC= or sibling tree's, which are someone else's.
+    if [ -z "$LIGHTC" ] && [ -f lightc/configure ] && [ -f lightc/build.ninja ]; then
+        (cd lightc && ./configure clean > /dev/null && rm -f build.ninja .ninja_log .ninja_deps)
+        echo "Cleaning lightc/build/"
+    fi
+    exit 0
+fi
+
+case "$MODE" in
+    debug|release|tiny|ubsan|hosted|ctcheck|ctgrind) ;;
+    *)
+        echo "Unknown mode: $MODE"
+        echo "Usage: $0 [debug|release|tiny|ubsan|hosted|ctcheck|ctgrind|clean]"
+        exit 1
+        ;;
+esac
+
+if [ "$MODE" = ctcheck ]; then
+    CC=${CC:-clang}
+else
+    CC=${CC:-gcc}
+fi
+
+# --- lightc ---
+
+if [ -n "$LIGHTC" ]; then
+    LIGHTC_KIND=external
+    LIGHTC_HOW="LIGHTC="
+elif [ -f lightc/include/lightc/version.h ]; then
+    LIGHTC=lightc
+    LIGHTC_KIND=submodule
+    LIGHTC_HOW="the submodule"
+elif [ -f ../lightc/include/lightc/version.h ]; then
+    LIGHTC=../lightc
+    LIGHTC_KIND=external
+    LIGHTC_HOW="a sibling checkout"
+else
+    echo "lightc not found. Fetch the pinned submodule:"
+    echo "  git submodule update --init"
+    echo "or name a lightc tree: LIGHTC=/path/to/lightc ./configure"
+    exit 1
+fi
+LIGHTC=${LIGHTC%/}
+if [ ! -f "$LIGHTC/include/lightc/version.h" ]; then
+    echo "$LIGHTC is not a lightc tree: it has no include/lightc/version.h"
+    exit 1
+fi
+# ninja splits a path at spaces and takes $ and : as its own.
+case "$LIGHTC" in
+    *[!A-Za-z0-9/._+-]*)
+        echo "LIGHTC=$LIGHTC: only letters, digits and /._+- may be in the path"
+        exit 1
+        ;;
+esac
+
+# The version, from the one place lightc writes it, as lightc's configure
+# reads it.
+LIGHTC_VERSION=$(awk '$1 == "#define" && $2 ~ /^LC_VERSION_(MAJOR|MINOR|PATCH)$/ { if (!($2 in v)) n++; v[$2] = $3 }
+                      END { if (n == 3) print v["LC_VERSION_MAJOR"] "." v["LC_VERSION_MINOR"] "." v["LC_VERSION_PATCH"] }' \
+                 "$LIGHTC/include/lightc/version.h")
+if [ -z "$LIGHTC_VERSION" ]; then
+    echo "$LIGHTC/include/lightc/version.h does not define LC_VERSION_MAJOR, _MINOR and _PATCH"
+    exit 1
+fi
+LIGHTC_MAJOR=${LIGHTC_VERSION%%.*}
+LIGHTC_MINOR=${LIGHTC_VERSION#*.}
+LIGHTC_PATCH=${LIGHTC_MINOR#*.}
+LIGHTC_MINOR=${LIGHTC_MINOR%%.*}
+
+# 0.2.1 is the first lightc with the stack protector's canary and
+# __stack_chk_fail, which every freestanding object here is built to use,
+# and with lc_random_bytes. The submodule pins 0.2.1.
+if [ $((LIGHTC_MAJOR * 10000 + LIGHTC_MINOR * 100 + LIGHTC_PATCH)) -lt 201 ]; then
+    echo "$LIGHTC is lightc $LIGHTC_VERSION; lightseal needs 0.2.1 or newer"
+    exit 1
+fi
+
+# The ABI tag every object compiled with lightc's headers refers to
+# (<lightc/version.h>). liblightc.a defines it; a hosted program links no
+# liblightc.a, so its link defines the tag instead.
+ABI_TAG="lc_abi_${LIGHTC_MAJOR}_${LIGHTC_MINOR}"
+
+# --- C23 (GCC 14 and newer say -std=c23, older ones -std=c2x) ---
+
+if $CC -std=c23 -x c -E /dev/null >/dev/null 2>&1; then
+    CSTD="-std=c23"
+else
+    CSTD="-std=c2x"
+fi
+
+# --- Target arch: the first field of CC's target triple ---
+
+if ! TARGET=$($CC -dumpmachine 2>/dev/null) || [ -z "$TARGET" ]; then
+    echo "'$CC -dumpmachine' failed: set CC to a GCC or clang for x86_64 or aarch64"
+    exit 1
+fi
+ARCH=${TARGET%%-*}
+case "$ARCH" in
+    x86_64)  ARCH_FLAGS="" ;;
+    aarch64) ARCH_FLAGS="-mno-outline-atomics" ;;
+    *)
+        echo "Unsupported architecture: $ARCH ($CC targets $TARGET)"
+        exit 1
+        ;;
+esac
+
+# ar with CC's prefix when CC has one and that ar is installed, as lightc's
+# configure finds it.
+if [ -z "$AR" ]; then
+    CC_WORD=${CC##* }
+    case "$CC_WORD" in
+        *-gcc|*-gcc-[0-9]*|*-clang|*-clang-[0-9]*)
+            PREFIXED="${CC_WORD%-*}-ar"
+            case "$CC_WORD" in *-gcc-[0-9]*|*-clang-[0-9]*) PREFIXED="${CC_WORD%-*-*}-ar" ;; esac
+            if command -v "$PREFIXED" >/dev/null 2>&1; then AR="$PREFIXED"; fi
+            ;;
+    esac
+    AR=${AR:-ar}
+fi
+
+# objdump, for the check that the library divides nothing
+# (ci/no-division.sh): the one beside ar, with its prefix.
+if [ -z "${OBJDUMP:-}" ]; then
+    case "$AR" in
+        *-ar) OBJDUMP="${AR%-ar}-objdump" ;;
+        *)    OBJDUMP="objdump" ;;
+    esac
+fi
+if ! command -v "$OBJDUMP" >/dev/null 2>&1; then
+    OBJDUMP=""
+fi
+
+# --- Build mode ---
+
+WARN="-Wall -Wextra -Wpedantic"
+
+# The stack protector, in every mode, as lightc and lightparser build.
+PROTECT="-fstack-protector-strong"
+
+# What lightc gives a program on it: no C library. A program links as a
+# static executable with lightc's linker script and the flags of
+# lightc.pc's libs_nopie. -ffunction-sections with --gc-sections keeps only
+# what a program reaches, so one that seals links no code that opens.
+FREESTANDING="-ffreestanding $PROTECT -fno-math-errno -ffp-contract=off -ffunction-sections -fdata-sections${ARCH_FLAGS:+ ${ARCH_FLAGS}}"
+LINK_LIGHTC="-static -no-pie -nostdlib -nostartfiles -nodefaultlibs -Wl,--build-id=sha1 -Wl,--gc-sections"
+LDSCRIPT="lightc.ld"
+
+HOSTED=0
+CTCHECK=0
+GRIND=0
+case "$MODE" in
+    debug)
+        MODE_CFLAGS="$CSTD -O0 -g3 $WARN $FREESTANDING"
+        DESC="debug (no optimization, full debug symbols)"
+        ;;
+    release)
+        MODE_CFLAGS="$CSTD -O2 -DNDEBUG $WARN $FREESTANDING"
+        DESC="release (optimized)"
+        ;;
+    tiny)
+        MODE_CFLAGS="$CSTD -Os -DNDEBUG $WARN $FREESTANDING -fno-asynchronous-unwind-tables"
+        LDSCRIPT="lightc-tiny.ld"
+        DESC="tiny (minimal size)"
+        ;;
+    # As lightc's ubsan: every failed check is a trap instruction, since a
+    # freestanding program has no sanitizer runtime.
+    ubsan)
+        MODE_CFLAGS="$CSTD -O1 -g $WARN $FREESTANDING -fsanitize=undefined -fsanitize-trap=all"
+        DESC="ubsan (undefined behavior traps, debug symbols)"
+        ;;
+    # With the C library and the sanitizers' runtimes, which report what
+    # failed and where. -fno-sanitize-recover makes every report fatal, so a
+    # test fails on it.
+    hosted)
+        SANITIZE="-fsanitize=address,undefined -fno-sanitize-recover=all"
+        MODE_CFLAGS="$CSTD -O1 -g $WARN $SANITIZE $PROTECT -fno-omit-frame-pointer -DLSL_HOSTED"
+        DESC="hosted (C library, AddressSanitizer and UndefinedBehaviorSanitizer)"
+        HOSTED=1
+        ;;
+    # MemorySanitizer reports a branch on, or an address made from, memory
+    # it holds for uninitialized, which tests/ct_check.c makes of every
+    # secret. -O2, as the release build: the question is what the compiler
+    # makes of the code. A secret passed to a function or returned from one
+    # is no leak, so the checks of parameters and return values are off.
+    ctcheck)
+        SANITIZE="-fsanitize=memory -fno-sanitize-memory-param-retval -fno-sanitize-recover=all"
+        MODE_CFLAGS="$CSTD -O2 -g $WARN $SANITIZE $PROTECT -fno-omit-frame-pointer -DLSL_HOSTED -DLSL_CT_CHECK_MSAN"
+        DESC="ctcheck (C library, MemorySanitizer: the constant-time check)"
+        HOSTED=1
+        CTCHECK=1
+        ;;
+    # The same check by valgrind's memcheck, which reads machine code: the
+    # flags are the release build's, less what makes a freestanding
+    # program, so what it checks is what that compiler makes of the code
+    # at that level. memcheck takes a secret for uninitialized memory too,
+    # and follows it through additions and multiplications as well, which
+    # MemorySanitizer does not (src/ct.h).
+    ctgrind)
+        SANITIZE=""
+        MODE_CFLAGS="$CSTD -O2 -g -DNDEBUG $WARN $PROTECT -fno-math-errno -ffp-contract=off -DLSL_HOSTED -DLSL_CT_CHECK_VALGRIND"
+        DESC="ctgrind (C library, for valgrind's memcheck: the constant-time check of the machine code)"
+        HOSTED=1
+        CTCHECK=1
+        GRIND=1
+        ;;
+esac
+
+if [ "$HOSTED" -eq 1 ]; then
+    MODE_LDFLAGS="$SANITIZE -Wl,--defsym=$ABI_TAG=0"
+    LIGHTC_LIB=""
+else
+    MODE_LDFLAGS="$LINK_LIGHTC -T $LIGHTC/$LDSCRIPT"
+    LIGHTC_LIB="$LIGHTC/build/liblightc.a"
+fi
+
+mkdir -p "$BUILDDIR"
+
+# A compiler without the sanitizers' runtimes fails every hosted link, so
+# say it once here. GCC keeps them in packages of their own, and has no
+# MemorySanitizer.
+FUZZ=0
+ORACLE=0
+OPENSSL_LIBS=${OPENSSL_LIBS:--lcrypto}
+if [ "$HOSTED" -eq 1 ]; then
+    printf 'int main(void) { return 0; }\n' > "$BUILDDIR/probe.c"
+    if ! $CC $SANITIZE "$BUILDDIR/probe.c" -o "$BUILDDIR/probe" >/dev/null 2>&1; then
+        rm -f "$BUILDDIR/probe.c" "$BUILDDIR/probe"
+        echo "$CC can't link a program${SANITIZE:+ with $SANITIZE}."
+        if [ "$GRIND" -eq 1 ]; then
+            echo "The valgrind check needs a compiler that links programs with the C library."
+        elif [ "$CTCHECK" -eq 1 ]; then
+            echo "The constant-time check needs clang and compiler-rt's MemorySanitizer: CC=clang."
+        else
+            echo "Install its sanitizer runtimes (libasan and libubsan for GCC), or use CC=clang."
+        fi
+        exit 1
+    fi
+    if [ "$CTCHECK" -eq 0 ]; then
+        # libFuzzer comes with clang only.
+        printf '#include <stddef.h>\n#include <stdint.h>\nint LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) { (void)d; (void)n; return 0; }\n' > "$BUILDDIR/probe.c"
+        if $CC $SANITIZE -fsanitize=fuzzer "$BUILDDIR/probe.c" -o "$BUILDDIR/probe" >/dev/null 2>&1; then
+            FUZZ=1
+        fi
+        # OpenSSL with ML-KEM, 3.5 or newer, for the comparison.
+        printf '#include <openssl/evp.h>\n#include <openssl/core_names.h>\nint main(void) { const char *seed = OSSL_PKEY_PARAM_ML_KEM_SEED; EVP_PKEY_CTX *c = EVP_PKEY_CTX_new_from_name(NULL, "ML-KEM-768", NULL); (void)seed; return c == NULL; }\n' > "$BUILDDIR/probe.c"
+        if $CC "$BUILDDIR/probe.c" $OPENSSL_LIBS -o "$BUILDDIR/probe" >/dev/null 2>&1 && "$BUILDDIR/probe" >/dev/null 2>&1; then
+            ORACLE=1
+        fi
+    fi
+    if [ "$GRIND" -eq 1 ]; then
+        # valgrind, and the header its requests are made through.
+        printf '#include <valgrind/memcheck.h>\nint main(void) { int x = 0; (void)VALGRIND_MAKE_MEM_DEFINED(&x, sizeof x); return x; }\n' > "$BUILDDIR/probe.c"
+        if ! $CC "$BUILDDIR/probe.c" -o "$BUILDDIR/probe" >/dev/null 2>&1; then
+            rm -f "$BUILDDIR/probe.c" "$BUILDDIR/probe"
+            echo "$CC finds no <valgrind/memcheck.h>: install valgrind with its headers"
+            echo "(the package is valgrind, or valgrind-devel where the headers are apart)."
+            exit 1
+        fi
+        VALGRIND=${VALGRIND:-valgrind}
+        if ! command -v "$VALGRIND" >/dev/null 2>&1; then
+            rm -f "$BUILDDIR/probe.c" "$BUILDDIR/probe"
+            echo "$VALGRIND is not installed: the check runs under it (set VALGRIND to name another)."
+            exit 1
+        fi
+    fi
+    rm -f "$BUILDDIR/probe.c" "$BUILDDIR/probe"
+fi
+
+# --- lightc's library ---
+
+# The submodule is configured here, in this mode, with this compiler, and
+# ninja builds its library as a step of lightseal's build. lightc gets
+# none of lightseal's CFLAGS and LDFLAGS.
+LIGHTC_EDGES=""
+if [ "$HOSTED" -eq 0 ]; then
+    if [ "$LIGHTC_KIND" = submodule ]; then
+        if ! (cd "$LIGHTC" && CFLAGS= LDFLAGS= CC="$CC" ./configure "$MODE" > ../"$BUILDDIR"/lightc-configure.log 2>&1); then
+            echo "lightc's configure failed; its output is in $BUILDDIR/lightc-configure.log"
+            exit 1
+        fi
+        LIGHTC_EDGES="
+# lightc's ninja decides whether its library is current; restat keeps what
+# links it from relinking when it is.
+rule lightc
+  command = ninja -C $LIGHTC build/liblightc.a > \$builddir/lightc-build.log 2>&1 || { cat \$builddir/lightc-build.log; exit 1; }
+  description = NINJA $LIGHTC build/liblightc.a
+  restat = 1
+
+build $LIGHTC_LIB: lightc | always
+build always: phony
+"
+    elif [ ! -f "$LIGHTC_LIB" ]; then
+        echo "$LIGHTC_LIB does not exist."
+        echo "  $LIGHTC is not lightseal's own submodule, so lightseal won't configure or build it."
+        echo "  Build it yourself:   (cd $LIGHTC && ./configure $MODE && ninja build/liblightc.a)"
+        echo "  or use the pinned copy:   git submodule update --init"
+        exit 1
+    fi
+fi
+
+# --- What gets built ---
+
+# The library: every source of src/. None includes a libc header, so every
+# mode compiles them the same way.
+LIB_SOURCES=""
+for f in src/*.c; do
+    LIB_SOURCES="$LIB_SOURCES $(basename "$f" .c)"
+done
+# The suites: tests/test_*.c, each on lightc's tests/test.h, or in the
+# hosted mode on tests/hosted/test.h, which gives the same macros on libc.
+SUITES=""
+for f in tests/test_*.c; do
+    [ -f "$f" ] && SUITES="$SUITES $(basename "$f" .c)"
+done
+
+BUILDS=""
+LIB_OBJS=""
+for f in $LIB_SOURCES; do
+    BUILDS="${BUILDS}build \$builddir/lib/$f.o: cc src/$f.c
+"
+    LIB_OBJS="$LIB_OBJS \$builddir/lib/$f.o"
+done
+BUILDS="${BUILDS}build \$builddir/liblightseal.a: ar$LIB_OBJS
+"
+
+TARGETS="\$builddir/liblightseal.a"
+TESTS=""
+if [ "$CTCHECK" -eq 1 ]; then
+    if [ -f tests/ct_check.c ]; then
+        BUILDS="${BUILDS}build \$builddir/shim.o: cc tests/hosted/shim.c
+build \$builddir/ct_check.o: cc tests/ct_check.c
+build \$builddir/ct_check: link \$builddir/ct_check.o \$builddir/shim.o \$builddir/liblightseal.a
+"
+        if [ "$GRIND" -eq 1 ]; then
+            BUILDS="${BUILDS}build test-ct: grind \$builddir/ct_check
+build test-ct-branch: grind_must_report \$builddir/ct_check
+  leak = branch
+build test-ct-index: grind_must_report \$builddir/ct_check
+  leak = index
+"
+        else
+            BUILDS="${BUILDS}build test-ct: run \$builddir/ct_check
+build test-ct-branch: must_report \$builddir/ct_check
+  leak = branch
+build test-ct-index: must_report \$builddir/ct_check
+  leak = index
+"
+        fi
+        TARGETS="$TARGETS \$builddir/ct_check"
+        TESTS="$TESTS test-ct test-ct-branch test-ct-index"
+    fi
+elif [ "$HOSTED" -eq 1 ]; then
+    BUILDS="${BUILDS}build \$builddir/shim.o: cc tests/hosted/shim.c
+"
+    for s in $SUITES; do
+        BUILDS="${BUILDS}build \$builddir/$s.o: cc tests/$s.c
+  cflags = \$cflags -Itests/hosted
+build \$builddir/$s: link \$builddir/$s.o \$builddir/shim.o \$builddir/liblightseal.a
+build run-$s: run \$builddir/$s
+"
+        TARGETS="$TARGETS \$builddir/$s"
+        TESTS="$TESTS run-$s"
+    done
+    if [ "$ORACLE" -eq 1 ] && [ -f tests/hosted/oracle.c ]; then
+        BUILDS="${BUILDS}build \$builddir/oracle.o: cc tests/hosted/oracle.c
+build \$builddir/oracle: link \$builddir/oracle.o \$builddir/shim.o \$builddir/liblightseal.a
+  libs = $OPENSSL_LIBS
+build run-oracle: run \$builddir/oracle
+"
+        TARGETS="$TARGETS \$builddir/oracle"
+        TESTS="$TESTS run-oracle"
+    fi
+    if [ "$FUZZ" -eq 1 ] && ls tests/fuzz/fuzz_*.c >/dev/null 2>&1; then
+        # The library once more, with the fuzzer's counters in it: the
+        # fuzzer finds its way by which of the library's branches an input
+        # took, so a target linked with the plain library would be fuzzed
+        # blind.
+        FUZZ_OBJS=""
+        for f in $LIB_SOURCES; do
+            BUILDS="${BUILDS}build \$builddir/fuzz/lib/$f.o: cc src/$f.c
+  cflags = \$cflags -fsanitize=fuzzer-no-link
+"
+            FUZZ_OBJS="$FUZZ_OBJS \$builddir/fuzz/lib/$f.o"
+        done
+        BUILDS="${BUILDS}build \$builddir/fuzz/liblightseal.a: ar$FUZZ_OBJS
+"
+        for f in tests/fuzz/fuzz_*.c; do
+            t=$(basename "$f" .c)
+            # How many inputs ninja test gives the target: what its source
+            # says after "FUZZ_RUNS:", or 20000. A target whose every input
+            # costs a KEM operation says a small number.
+            runs=$(sed -n 's/^.*FUZZ_RUNS: *\([0-9][0-9]*\).*$/\1/p' "$f" | head -n 1)
+            BUILDS="${BUILDS}build \$builddir/fuzz/$t.o: cc tests/fuzz/$t.c
+  cflags = \$cflags -fsanitize=fuzzer-no-link
+build \$builddir/fuzz/$t: link \$builddir/fuzz/$t.o \$builddir/shim.o \$builddir/fuzz/liblightseal.a
+  ldflags = \$ldflags -fsanitize=fuzzer
+build run-$t: fuzz_runs \$builddir/fuzz/$t
+  runs = ${runs:-20000}
+"
+            TARGETS="$TARGETS \$builddir/fuzz/$t"
+            TESTS="$TESTS run-$t"
+        done
+    fi
+    if [ -f tools/lightseal/main.c ]; then
+        BUILDS="${BUILDS}build \$builddir/tool/main.o: cc tools/lightseal/main.c
+build \$builddir/tool/sys_hosted.o: cc tools/lightseal/sys_hosted.c
+build \$builddir/lightseal: link \$builddir/tool/main.o \$builddir/tool/sys_hosted.o \$builddir/shim.o \$builddir/liblightseal.a
+build test-cli: cli_cases | \$builddir/lightseal tests/cli/run.sh
+"
+        TARGETS="$TARGETS \$builddir/lightseal"
+        TESTS="$TESTS test-cli"
+    fi
+else
+    for s in $SUITES; do
+        BUILDS="${BUILDS}build \$builddir/$s.o: cc tests/$s.c
+  cflags = \$cflags -I$LIGHTC/tests
+build \$builddir/$s: link \$builddir/$s.o \$builddir/liblightseal.a | $LIGHTC_LIB
+  libs = $LIGHTC_LIB
+build run-$s: run \$builddir/$s
+"
+        TARGETS="$TARGETS \$builddir/$s"
+        TESTS="$TESTS run-$s"
+    done
+    # No instruction that divides in the library's objects, as this mode's
+    # compiler made them.
+    if [ -n "$OBJDUMP" ]; then
+        BUILDS="${BUILDS}build test-no-division: no_division$LIB_OBJS | ci/no-division.sh
+"
+        TESTS="$TESTS test-no-division"
+    fi
+    # The program that ci/ct-trace.sh runs under an emulator: built with
+    # the library as it is shipped, and not run by ninja test.
+    if [ -f tests/ct_trace.c ]; then
+        BUILDS="${BUILDS}build \$builddir/ct_trace.o: cc tests/ct_trace.c
+build \$builddir/ct_trace: link \$builddir/ct_trace.o \$builddir/liblightseal.a | $LIGHTC_LIB
+  libs = $LIGHTC_LIB
+"
+        TARGETS="$TARGETS \$builddir/ct_trace"
+    fi
+    if [ -f tools/lightseal/main.c ]; then
+        BUILDS="${BUILDS}build \$builddir/tool/main.o: cc tools/lightseal/main.c
+build \$builddir/tool/sys_lightc.o: cc tools/lightseal/sys_lightc.c
+build \$builddir/lightseal: link \$builddir/tool/main.o \$builddir/tool/sys_lightc.o \$builddir/liblightseal.a | $LIGHTC_LIB
+  libs = $LIGHTC_LIB
+build test-cli: cli_cases | \$builddir/lightseal tests/cli/run.sh
+"
+        TARGETS="$TARGETS \$builddir/lightseal"
+        TESTS="$TESTS test-cli"
+    fi
+fi
+
+# --- Generate build.ninja ---
+
+cat > build.ninja << EOF
+# Generated by ./configure $MODE. Do not edit.
+
+builddir = $BUILDDIR
+cc = $CC
+ar = $AR
+runner = ${RUNNER:-}
+cflags = $MODE_CFLAGS -Iinclude -Isrc -I$LIGHTC/include${CFLAGS:+ ${CFLAGS}}
+ldflags = $MODE_LDFLAGS${LDFLAGS:+ ${LDFLAGS}}
+libs =
+
+rule cc
+  command = \$cc \$cflags -MD -MF \$out.d -c \$in -o \$out
+  depfile = \$out.d
+  deps = gcc
+  description = CC \$out
+
+rule ar
+  command = rm -f \$out && \$ar rcs \$out \$in
+  description = AR \$out
+
+rule link
+  command = \$cc \$in \$libs \$ldflags -o \$out
+  description = LINK \$out
+
+# A suite, or another program that checks itself and exits 0 or 1. Its
+# output is shown only when it fails.
+rule run
+  command = \$runner \$in > \$in.log 2>&1 || { cat \$in.log; exit 1; }
+  description = RUN \$in
+
+# A fuzz target for a fixed number of inputs from a fixed seed, with no
+# corpus: enough to show that it builds and still runs clean, not a
+# fuzzing campaign (ci/fuzz.sh runs those, and keeps a corpus).
+rule fuzz_runs
+  command = \$in -runs=\$runs -seed=1 -max_len=70000 > \$in.log 2>&1 || { cat \$in.log; exit 1; }
+  description = FUZZ \$in
+
+# The constant-time check told to leak a secret, by a branch or by an
+# index: MemorySanitizer must stop it with a report. When the program runs
+# to its end instead, the check checks nothing, and that is the failure.
+rule must_report
+  command = if \$in \$leak > \$in.\$leak.log 2>&1; then echo "\$in \$leak: MemorySanitizer let a secret through"; cat \$in.\$leak.log; exit 1; fi; grep -q use-of-uninitialized-value \$in.\$leak.log || { cat \$in.\$leak.log; exit 1; }
+  description = MUST REPORT \$in \$leak
+
+# The constant-time check under valgrind's memcheck, which reports a
+# branch on a secret, or an address made from one, as a use of an
+# uninitialised value, and exits with 99 at the end when it reported any.
+# The check itself exits 1 when a result is wrong or carries the wrong
+# marks.
+rule grind
+  command = ${VALGRIND:-valgrind} -q --error-exitcode=99 \$in > \$in.log 2>&1 || { cat \$in.log; exit 1; }
+  description = VALGRIND \$in
+
+# The same told to leak a secret: memcheck must report it.
+rule grind_must_report
+  command = ${VALGRIND:-valgrind} -q --error-exitcode=99 \$in \$leak > \$in.\$leak.log 2>&1; status=\$\$?; if [ \$\$status -ne 99 ]; then echo "\$in \$leak: memcheck let a secret through (exit status \$\$status)"; cat \$in.\$leak.log; exit 1; fi
+  description = VALGRIND MUST REPORT \$in \$leak
+
+# The disassembly of the library's objects, searched for an instruction
+# that divides (docs/design.md, P4).
+rule no_division
+  command = sh ci/no-division.sh $OBJDUMP \$in > \$builddir/no-division.log 2>&1 || { cat \$builddir/no-division.log; exit 1; }
+  description = CHECK no division in the library
+
+# The tool's cases: keys, sealed files and what must be refused.
+rule cli_cases
+  command = RUNNER="\$runner" sh tests/cli/run.sh \$builddir/lightseal > \$builddir/cli.log 2>&1 || { cat \$builddir/cli.log; exit 1; }
+  description = TEST tests/cli
+
+$BUILDS$LIGHTC_EDGES
+build all: phony $TARGETS
+build test: phony $TESTS | all
+
+default all
+EOF
+
+echo "Configured: $DESC"
+echo "  CC      $CC ($ARCH)"
+echo "  lightc  $LIGHTC, $LIGHTC_VERSION ($LIGHTC_HOW)"
+if [ "$HOSTED" -eq 1 ] && [ "$CTCHECK" -eq 0 ]; then
+    [ "$ORACLE" -eq 1 ] && echo "  OpenSSL with ML-KEM found: ninja test compares with it" \
+                        || echo "  no OpenSSL 3.5 or newer links with '$OPENSSL_LIBS': the comparison with it is left out"
+    [ "$FUZZ" -eq 1 ] && echo "  libFuzzer found: ninja test runs each fuzz target briefly" \
+                      || echo "  $CC has no libFuzzer: the fuzz targets are left out (CC=clang builds them)"
+fi
+if [ "$HOSTED" -eq 0 ] && [ -z "$OBJDUMP" ]; then
+    echo "  no objdump: the check that the library divides nothing is left out (set OBJDUMP)"
+fi
+echo "Run ninja to build, ninja test to test."
